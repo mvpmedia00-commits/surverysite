@@ -7,6 +7,7 @@
   <title>MVP Media Solicitud para performer adulto</title>
   <meta name="description" content="Solicitud de casting para personas adultas (18+) de MVP Media. Las solicitudes se revisan en privado.">
   <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
   <link rel="stylesheet" href="assets/site-theme.css">
   <style>
     .page { padding: 18px 0 56px; }
@@ -55,7 +56,8 @@
 <body>
   <main class="page">
     <section class="hero" id="inviteGate" hidden>
-      <h1>This link is not available</h1>
+      <h1>Este enlace no está disponible</h1>
+      <p>Si necesitas más tiempo, pide un enlace nuevo.</p>
     </section>
     <div id="applicationShell" hidden>
     <header class="hero">
@@ -303,9 +305,19 @@
 
   <script>
     const SUBMIT_ENDPOINT = "/api/submit-performer";
-    // Invite gate is temporarily off at Matthew's request so the plain URL shows the form.
-    // Set REQUIRE_INVITE to true to require a valid ?invite= token again.
-    const REQUIRE_INVITE = false;
+    const pageUrl = new URL(window.location.href);
+    const hashParams = new URLSearchParams(pageUrl.hash.slice(1));
+    const hasInvite = hashParams.has("invite") || pageUrl.searchParams.has("invite");
+    const inviteToken = hashParams.get("invite") ?? pageUrl.searchParams.get("invite") ?? "";
+    if (pageUrl.searchParams.has("invite")) {
+      pageUrl.searchParams.delete("invite");
+      hashParams.set("invite", inviteToken);
+      pageUrl.hash = hashParams.toString();
+      window.history.replaceState(null, "", pageUrl);
+    }
+    const inviteExpiredMessage = "Tu enlace caducó o ya no está disponible. Pide un enlace nuevo.";
+    let inviteDeadline = Infinity;
+    const inviteExpired = () => performance.now() >= inviteDeadline;
 
     const AUTOSAVE_KEY = "mvp-adult-performer-application-draft-es";
     const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
@@ -537,6 +549,7 @@
       const responseText = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/submit-performer?upload=1");
+        if (hasInvite) xhr.setRequestHeader("X-Performer-Invite", inviteToken);
         xhr.setRequestHeader("Content-Type", prepared.type || "image/jpeg");
         xhr.upload.onprogress = (event) => {
           if (!progress || !event.lengthComputable) return;
@@ -544,6 +557,11 @@
           progress.value = Math.round((event.loaded / event.total) * 100);
         };
         xhr.onload = () => {
+          if (xhr.status === 403 && hasInvite) {
+            inviteDeadline = 0;
+            reject(new Error(inviteExpiredMessage));
+            return;
+          }
           if (xhr.status < 200 || xhr.status >= 300) reject(new Error("No se pudo subir la foto"));
           else resolve(xhr.responseText);
         };
@@ -686,6 +704,10 @@
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (inviteExpired()) {
+        submitStatus.textContent = inviteExpiredMessage;
+        return;
+      }
       const firstError = validateForm();
       if (firstError) {
         const error = document.getElementById(firstError);
@@ -701,13 +723,16 @@
       try {
         const payload = await buildPayload();
         payload.lang = document.documentElement.lang === "es" ? "es" : "en";
-        const submittedInvite = new URLSearchParams(window.location.search).get("invite") || "";
-        payload.invite_token = /^[A-Za-z0-9_-]{20,128}$/.test(submittedInvite) ? submittedInvite : "";
+        payload.invite_token = inviteToken;
         const response = await fetch(SUBMIT_ENDPOINT, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
+        if (response.status === 403 && hasInvite) {
+          inviteDeadline = 0;
+          throw new Error(inviteExpiredMessage);
+        }
         if (!response.ok) throw new Error("No se pudo enviar");
         localStorage.removeItem(AUTOSAVE_KEY);
         form.hidden = true;
@@ -715,18 +740,21 @@
         document.getElementById("successMessage").scrollIntoView({ behavior: "smooth", block: "start" });
       } catch (error) {
         const known = ["No se pudo preparar esta foto.", "Esta foto es demasiado grande para enviarla.", "No se pudo subir la foto"];
+        if (inviteExpired()) {
+          submitStatus.textContent = inviteExpiredMessage;
+          return;
+        }
         submitStatus.textContent = known.includes(error && error.message) ? error.message : "No se pudo enviar. Revisa tus fotos e inténtalo de nuevo.";
         submitBtn.disabled = false;
       }
     });
 
     const beginApplication = () => {
-      const invite = new URLSearchParams(window.location.search).get("invite") || "";
-      document.querySelectorAll(".lang-switch a").forEach((link) => {
-        const url = new URL(link.getAttribute("href"), window.location.origin);
-        if (invite) url.searchParams.set("invite", invite);
-        link.setAttribute("href", `${url.pathname}${url.search}`);
-      });
+      if (hasInvite) {
+        document.querySelectorAll(".lang-switch a").forEach((link) => {
+          link.hash = new URLSearchParams({ invite: inviteToken }).toString();
+        });
+      }
       if (localStorage.getItem(AUTOSAVE_KEY)) {
         draftPrompt.hidden = false;
         autosaveStatus.textContent = "Hay un borrador guardado en este dispositivo";
@@ -739,8 +767,6 @@
 
     const inviteGate = document.getElementById("inviteGate");
     const applicationShell = document.getElementById("applicationShell");
-    const inviteToken = new URLSearchParams(window.location.search).get("invite") || "";
-    const inviteTokenLooksValid = /^[A-Za-z0-9_-]{20,128}$/.test(inviteToken);
     const showUnavailable = () => {
       if (applicationShell) applicationShell.remove();
       if (inviteGate) inviteGate.hidden = false;
@@ -750,32 +776,28 @@
       if (applicationShell) applicationShell.hidden = false;
       beginApplication();
     };
-    const logInviteOpen = () => {
-      if (!inviteTokenLooksValid) return;
-      fetch("/api/performer-invite", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ invite: inviteToken })
-      }).catch(() => {});
-    };
-
-    if (!REQUIRE_INVITE) {
+    if (!hasInvite) {
       showForm();
-      logInviteOpen();
-    } else if (!inviteTokenLooksValid) {
+    } else if (!/^[A-Za-z0-9_-]{20,128}$/.test(inviteToken)) {
       showUnavailable();
     } else {
       fetch("/api/performer-invite", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ invite: inviteToken })
-      }).then((response) => response.json().then((data) => ({ ok: response.ok, data })).catch(() => ({ ok: false, data: null })))
+      }).then((response) => response.ok ? response.json() : null)
         .then((result) => {
-          if (!result.ok || !result.data || result.data.available !== true) {
+          if (!result?.available || !Number.isFinite(result.remainingMs) || result.remainingMs <= 0) {
             showUnavailable();
             return;
           }
+          inviteDeadline = performance.now() + result.remainingMs;
           showForm();
+          setTimeout(() => {
+            if (form.hidden) return;
+            submitBtn.disabled = true;
+            submitStatus.textContent = inviteExpiredMessage;
+          }, result.remainingMs);
         })
         .catch(showUnavailable);
     }

@@ -7,6 +7,7 @@
   <title>MVP Media</title>
   <meta name="description" content="Private casting application. Aplicación privada de casting.">
   <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
   <link rel="stylesheet" href="assets/site-theme.css">
   <link rel="stylesheet" href="assets/performer-force-light.css">
   <style>
@@ -249,12 +250,18 @@
     </section>
   </main>
   <script>
-    const search = window.location.search;
-    if (search) {
-      document.querySelectorAll("a.lang-choice").forEach((link) => {
-        link.search = search;
-      });
+    const url = new URL(window.location.href);
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    if (url.searchParams.has("invite")) {
+      if (!fragment.has("invite")) fragment.set("invite", url.searchParams.get("invite"));
+      url.searchParams.delete("invite");
+      url.hash = fragment.toString();
+      window.history.replaceState(null, "", url);
     }
+    document.querySelectorAll("a.lang-choice").forEach((link) => {
+      link.search = url.search;
+      link.hash = url.hash;
+    });
   </script>
 </body>
 </html>

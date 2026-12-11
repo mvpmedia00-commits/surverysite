@@ -25,11 +25,10 @@
   <main class="page">
     <header class="hero">
       <h1>Performer invites</h1>
-      <p>Create a private link for each person. A blocked link stops working immediately.</p>
+      <p>Create a private link for each person. It expires one hour after the first open. Blocking a link ends access immediately.</p>
     </header>
 
-    <!-- Auth is temporarily disabled at Matthew's request. Unhide this card and gate adminApp to turn sign-in back on. -->
-    <section class="card" id="loginCard" hidden>
+    <section class="card" id="loginCard">
       <form id="loginForm">
         <div class="field">
           <label for="password">Admin password</label>
@@ -40,7 +39,7 @@
       </form>
     </section>
 
-    <section id="adminApp">
+    <section id="adminApp" hidden>
       <form class="card" id="createForm">
         <h2>New invite</h2>
         <div class="field">
@@ -65,7 +64,6 @@
     </section>
   </main>
   <script>
-    // Auth is temporarily disabled at Matthew's request. The dashboard opens without a password.
     const TOKEN_KEY = "mvp-admin-session";
     const loginCard = document.getElementById("loginCard");
     const adminApp = document.getElementById("adminApp");
@@ -96,10 +94,15 @@
       const headers = { ...(options.headers || {}) };
       if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
       const response = await fetch(url, { ...options, headers });
+      if (response.status === 401) {
+        adminToken = "";
+        sessionStorage.removeItem(TOKEN_KEY);
+        showLogin("Sign in to manage invites.");
+      }
       return response;
     };
 
-    const linkFor = (token, path) => `${window.location.origin}${path}?invite=${encodeURIComponent(token)}`;
+    const linkFor = (token, path) => `${window.location.origin}${path}#invite=${encodeURIComponent(token)}`;
 
     const formatWhen = (value) => {
       if (!value) return "Never";
@@ -121,7 +124,7 @@
         const es = linkFor(invite.token, "/adult-performer-application-es");
         card.innerHTML = `
           <h2>${escapeHtml(invite.label || "Untitled")}</h2>
-          <p class="meta">${invite.blocked ? "Blocked" : "Active"} · Opened ${invite.open_count || 0} time${invite.open_count === 1 ? "" : "s"} · Last opened ${escapeHtml(formatWhen(invite.last_opened))}</p>
+          <p class="meta">${invite.blocked ? "Blocked" : invite.expires_at && Date.parse(invite.expires_at) <= Date.now() ? "Expired" : "Active"} · ${invite.expires_at ? `Expires ${escapeHtml(formatWhen(invite.expires_at))}` : "One hour from first open"}</p>
           <p class="meta">${escapeHtml(invite.notes || "")}</p>
           <div class="row">
             <button type="button" data-copy="${escapeHtml(en)}">Copy English link</button>
@@ -222,8 +225,12 @@
       loadInvites();
     });
 
-    showAdmin();
-    loadInvites();
+    if (adminToken) {
+      showAdmin();
+      loadInvites();
+    } else {
+      showLogin();
+    }
   </script>
 </body>
 </html>

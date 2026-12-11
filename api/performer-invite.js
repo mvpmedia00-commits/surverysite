@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
 import { validateAdminRequest } from "./_admin-auth.js";
 import { getSupabaseConfig } from "./_supabase.js";
+import { checkInvite, inviteExpiry, supabaseFetch } from "../lib/performer-invites.js";
 
 const SETUP_MESSAGE = "Performer invite tables are not set up yet. Run supabase/migrations/20261119_performer_invites.sql in the Supabase SQL editor, then reload the API schema.";
-const TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,128}$/;
 
 const respond = (res, status, payload) => {
   res.status(status).setHeader("Content-Type", "application/json");
@@ -22,32 +22,6 @@ const permissionDenied = (status, detail) => {
   return status === 401 || status === 403 || /row-level security|permission denied|JWT/i.test(text);
 };
 
-const supabaseFetch = async (cfg, path, options = {}) => {
-  const response = await fetch(`${cfg.supabaseUrl}/rest/v1/${path}`, {
-    method: options.method || "GET",
-    headers: {
-      apikey: cfg.supabaseKey,
-      Authorization: `Bearer ${cfg.supabaseKey}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      Prefer: options.prefer || "return=representation",
-      "Content-Profile": "public",
-      "Accept-Profile": "public"
-    },
-    body: options.body ? JSON.stringify(options.body) : undefined
-  });
-  const detail = await response.text();
-  let data = null;
-  if (detail) {
-    try {
-      data = JSON.parse(detail);
-    } catch {
-      data = null;
-    }
-  }
-  return { ok: response.ok, status: response.status, detail, data };
-};
-
 const failForStorage = (res, result) => {
   if (tablesMissing(result.status, result.detail)) {
     return respond(res, 503, { error: SETUP_MESSAGE });
@@ -58,73 +32,19 @@ const failForStorage = (res, result) => {
   return respond(res, 500, { error: "Could not reach invite storage." });
 };
 
-const clientIp = (req) => {
-  const forwarded = req.headers["x-forwarded-for"];
-  return String(forwarded || req.headers["x-real-ip"] || "").split(",")[0].trim();
-};
-
-const hashIp = (ip) => {
-  const value = String(ip || "").trim();
-  if (!value) return "";
-  const secret = process.env.ADMIN_DASHBOARD_PASSWORD || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-  if (secret) {
-    return crypto.createHmac("sha256", secret).update(value).digest("hex");
-  }
-  return crypto.createHash("sha256").update(value).digest("hex");
-};
-
 const summarize = (rows) => (Array.isArray(rows) ? rows : []).map((row) => {
-  const events = Array.isArray(row.performer_invite_events) ? row.performer_invite_events : [];
-  const lastOpened = events.reduce((latest, event) => {
-    const opened = event && event.opened_at ? event.opened_at : "";
-    return opened > latest ? opened : latest;
-  }, "");
-  return {
-    id: row.id,
-    token: row.token,
-    label: row.label || "",
-    notes: row.notes || "",
-    blocked: Boolean(row.blocked),
-    created_at: row.created_at,
-    open_count: events.length,
-    last_opened: lastOpened || null
-  };
+  const { performer_invite_events: events, ...invite } = row;
+  const firstOpened = events?.find((event) => event.id === row.id)?.opened_at;
+  return { ...invite, expires_at: firstOpened ? new Date(inviteExpiry(firstOpened)).toISOString() : null };
 });
 
-const trackOpen = async (req, res, rawToken) => {
-  const token = String(rawToken || "").trim();
-  if (!TOKEN_PATTERN.test(token)) {
-    return respond(res, 200, { ok: false, available: false });
-  }
-
+const openInvite = async (res, token) => {
   const cfg = getSupabaseConfig();
-  if (cfg.error) {
-    return respond(res, 503, { ok: false, available: false, error: cfg.error });
-  }
+  if (cfg.error) return respond(res, 503, { available: false, error: cfg.error });
 
-  const found = await supabaseFetch(
-    cfg,
-    `performer_invites?select=id,token,blocked&token=eq.${encodeURIComponent(token)}&limit=1`
-  );
-  if (!found.ok) return failForStorage(res, found);
-  const invite = Array.isArray(found.data) ? found.data[0] : null;
-  if (!invite || invite.blocked) {
-    return respond(res, 200, { ok: false, available: false });
-  }
-
-  const opened = await supabaseFetch(cfg, "performer_invite_events", {
-    method: "POST",
-    prefer: "return=minimal",
-    body: {
-      invite_id: invite.id,
-      token,
-      user_agent: String(req.headers["user-agent"] || "").slice(0, 400),
-      country: String(req.headers["x-vercel-ip-country"] || "").slice(0, 8),
-      ip_hash: hashIp(clientIp(req))
-    }
-  });
-  if (!opened.ok) return failForStorage(res, opened);
-  return respond(res, 200, { ok: true, available: true });
+  const result = await checkInvite(cfg, token, { activate: true });
+  if (result.error) return failForStorage(res, result.error);
+  return respond(res, 200, result);
 };
 
 const listInvites = async (res) => {
@@ -132,7 +52,7 @@ const listInvites = async (res) => {
   if (cfg.error) return respond(res, 503, { error: cfg.error });
   const result = await supabaseFetch(
     cfg,
-    "performer_invites?select=id,token,label,notes,blocked,created_at,performer_invite_events(opened_at)&order=created_at.desc"
+    "performer_invites?select=id,token,label,notes,blocked,created_at,performer_invite_events(id,opened_at)&performer_invite_events.order=opened_at.desc&performer_invite_events.limit=1&order=created_at.desc"
   );
   if (!result.ok) return failForStorage(res, result);
   return respond(res, 200, { ok: true, invites: summarize(result.data) });
@@ -153,7 +73,7 @@ const createInvite = async (res, body) => {
   const created = Array.isArray(result.data) ? result.data[0] : null;
   return respond(res, 200, {
     ok: true,
-    invite: created ? { ...created, open_count: 0, last_opened: null } : { token, label, notes, blocked: false, open_count: 0, last_opened: null }
+    invite: created ? { ...created, expires_at: null } : { token, label, notes, blocked: false, expires_at: null }
   });
 };
 
@@ -178,9 +98,8 @@ export default async function handler(req, res) {
     }
 
     if (req.method === "GET") {
-      // Auth is temporarily disabled at Matthew's request. To turn it back on:
-      // const auth = validateAdminRequest(req);
-      // if (!auth.ok) return respond(res, auth.status, { error: auth.error });
+      const auth = validateAdminRequest(req);
+      if (!auth.ok) return respond(res, auth.status, { error: auth.error });
       return listInvites(res);
     }
 
@@ -191,14 +110,14 @@ export default async function handler(req, res) {
 
     const body = req.body || {};
     if (body.action) {
-      // Auth is temporarily disabled at Matthew's request for create and block/unblock.
-      // To turn it back on, require validateAdminRequest(req) here again.
+      const auth = validateAdminRequest(req);
+      if (!auth.ok) return respond(res, auth.status, { error: auth.error });
       if (body.action === "create") return createInvite(res, body);
       if (body.action === "set-blocked") return setBlocked(res, body);
       return respond(res, 400, { error: "Unknown action." });
     }
 
-    return trackOpen(req, res, body.invite || body.token);
+    return await openInvite(res, body.invite || body.token);
   } catch (error) {
     return respond(res, 500, { error: "Unexpected server error" });
   }

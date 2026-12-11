@@ -1,4 +1,5 @@
 import { getSupabaseConfig } from "./_supabase.js";
+import { checkInvite, TOKEN_PATTERN } from "../lib/performer-invites.js";
 import { getBunnyConfig, isSafeStoragePath, newStoragePath, putStorageObject, sniffImage } from "../lib/bunny-storage.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -14,7 +15,6 @@ const YES_NO = ["", "Yes", "No"];
 const PLATFORM = ["", "Yes", "No", "Audition first"];
 const BASE_CONSENTS = ["18-plus", "adult-explicit-content", "voluntary", "can-decline", "comp-usage-release", "sti-disclosure", "contact"];
 const TIER2_CONSENT = "tier2-unprotected-sti";
-const TOKEN_PATTERN = /^[A-Za-z0-9_-]{20,128}$/;
 
 const respond = (res, status, payload) => {
   res.status(status).setHeader("Content-Type", "application/json");
@@ -241,6 +241,19 @@ const insertApplication = async (cfg, row) => {
   return { ok: response.ok, status: response.status, detail };
 };
 
+const checkSubmissionInvite = async (res, cfg, token) => {
+  const result = await checkInvite(cfg, token);
+  if (result.error) {
+    respond(res, 503, { error: "Could not verify the invite." });
+    return false;
+  }
+  if (!result.available) {
+    respond(res, 403, { code: "INVITE_UNAVAILABLE", error: "This invite has expired or is unavailable." });
+    return false;
+  }
+  return true;
+};
+
 export default async function handler(req, res) {
   try {
     if (req.method === "OPTIONS") {
@@ -259,7 +272,15 @@ export default async function handler(req, res) {
       return respond(res, 405, { error: "Method not allowed" });
     }
 
-    if (isPhotoUpload(req)) return handlePhotoUpload(req, res);
+    if (isPhotoUpload(req)) {
+      const invite = req.headers["x-performer-invite"];
+      if (invite) {
+        const cfg = getSupabaseConfig();
+        if (cfg.error) return respond(res, 503, { error: cfg.error });
+        if (!(await checkSubmissionInvite(res, cfg, invite))) return;
+      }
+      return await handlePhotoUpload(req, res);
+    }
 
     if (bodyTooLarge(req)) {
       return respond(res, 413, { error: "Application is too large." });
@@ -275,6 +296,8 @@ export default async function handler(req, res) {
 
     const cfg = getSupabaseConfig();
     if (cfg.error) return respond(res, 503, { error: cfg.error });
+
+    if (record.invite_token && !(await checkSubmissionInvite(res, cfg, record.invite_token))) return;
 
     const saved = await insertApplication(cfg, record);
     if (!saved.ok) {
